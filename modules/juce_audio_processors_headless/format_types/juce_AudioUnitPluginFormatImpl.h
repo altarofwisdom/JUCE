@@ -2219,9 +2219,22 @@ private:
             const auto auChannel = (int) inMapping.getAuIndexForJuceChannel (inBusNumber, (size_t) juceChannel);
 
             if (auChannel < buffer.getNumChannels())
-                memcpy (ioData->mBuffers[auChannel].mData, buffer.getReadPointer (juceChannel), sizeof (float) * inNumberFrames);
+            {
+                // An AU plugin is permitted to pass mData = nullptr in the AudioBufferList it
+                // provides to AudioUnitRender, signalling that the host should fill in the pointer
+                // rather than copying into the buffer. Honour that convention: assign the pointer
+                // directly and skip the memcpy to avoid a write through null.
+                auto* src = buffer.getReadPointer (juceChannel);
+                if (ioData->mBuffers[auChannel].mData == nullptr)
+                    ioData->mBuffers[auChannel].mData = const_cast<float*> (src);
+                else
+                    memcpy (ioData->mBuffers[auChannel].mData, src, sizeof (float) * inNumberFrames);
+            }
             else
-                zeromem (ioData->mBuffers[auChannel].mData, sizeof (float) * inNumberFrames);
+            {
+                if (ioData->mBuffers[auChannel].mData != nullptr)
+                    zeromem (ioData->mBuffers[auChannel].mData, sizeof (float) * inNumberFrames);
+            }
         }
 
         return noErr;
