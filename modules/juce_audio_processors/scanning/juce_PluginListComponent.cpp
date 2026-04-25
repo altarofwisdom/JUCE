@@ -170,6 +170,9 @@ public:
           numThreads (threads),
           allowAsync (allowPluginsWhichRequireAsynchronousInstantiation)
     {
+        pathChooserWindow.setLookAndFeel (&owner.getLookAndFeel());
+        progressWindow.setLookAndFeel (&owner.getLookAndFeel());
+
         const auto blacklisted = owner.list.getBlacklistedFiles();
         initiallyBlacklistedFiles = std::set<String> (blacklisted.begin(), blacklisted.end());
 
@@ -189,6 +192,14 @@ public:
 
             pathList.setSize (500, 300);
             pathList.setPath (path);
+            pathList.setColour (FileSearchPathListComponent::backgroundColourId,
+                                owner.findColour (FileSearchPathListComponent::backgroundColourId));
+            pathList.setColour (ListBox::backgroundColourId, owner.findColour (ListBox::backgroundColourId));
+            pathList.setColour (ListBox::textColourId, owner.findColour (ListBox::textColourId));
+            pathList.setColour (ListBox::outlineColourId, owner.findColour (ListBox::outlineColourId));
+            pathList.setColour (ScrollBar::backgroundColourId, owner.findColour (ScrollBar::backgroundColourId));
+            pathList.setColour (ScrollBar::trackColourId, owner.findColour (ScrollBar::trackColourId));
+            pathList.setColour (ScrollBar::thumbColourId, owner.findColour (ScrollBar::thumbColourId));
 
             pathChooserWindow.addCustomComponent (&pathList);
             pathChooserWindow.addButton (TRANS ("Scan"),   1, KeyPress (KeyPress::returnKey));
@@ -211,6 +222,9 @@ public:
 
     ~Scanner() override
     {
+        pathChooserWindow.setLookAndFeel (nullptr);
+        progressWindow.setLookAndFeel (nullptr);
+
         if (pool != nullptr)
         {
             pool->removeAllJobs (true, 60000);

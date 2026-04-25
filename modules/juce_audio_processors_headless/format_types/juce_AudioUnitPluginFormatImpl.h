@@ -50,6 +50,9 @@
 #include <CoreMIDI/MIDIServices.h>
 
 #include <CoreAudioKit/AUViewController.h>
+#include <cmath>
+#include <cstdlib>
+#include <cctype>
 
 #include <juce_audio_basics/native/juce_CoreAudioTimeConversions_mac.h>
 #include <juce_audio_basics/native/juce_CoreAudioLayouts_mac.h>
@@ -571,6 +574,43 @@ static void getOrCreateARAAudioUnit (VersionedAudioComponent auComponent, std::f
 //==============================================================================
 class AudioUnitPluginWindowCocoa;
 
+static bool tryParseStrictNumericHostedParamText (const String& text, double& parsed)
+{
+    const auto trimmed = text.trim();
+
+    if (trimmed.isEmpty())
+        return false;
+
+    const auto utf8 = trimmed.toStdString();
+    char* end = nullptr;
+    const auto value = std::strtod (utf8.c_str(), &end);
+
+    if (end == utf8.c_str() || ! std::isfinite (value))
+        return false;
+
+    while (*end != '\0' && std::isspace (static_cast<unsigned char> (*end)) != 0)
+        ++end;
+
+    if (*end != '\0')
+        return false;
+
+    parsed = value;
+    return true;
+}
+
+static String formatCompactHostedPlainValueText (double value, int decimals = 9)
+{
+    auto text = String (value, decimals);
+
+    while (text.containsChar ('.') && text.endsWithChar ('0'))
+        text = text.dropLastCharacters (1);
+
+    if (text.endsWithChar ('.'))
+        text = text.dropLastCharacters (1);
+
+    return text;
+}
+
 //==============================================================================
 class AudioUnitPluginInstanceHeadless : public AudioPluginInstance
 {
@@ -643,6 +683,24 @@ public:
         String getName (int /*maximumStringLength*/) const override { return name; }
         String getLabel() const override { return valueLabel; }
 
+        String getCurrentValueAsText() const override
+        {
+            {
+                const ScopedLock sl (pluginInstance.lock);
+
+                if (auto* au = pluginInstance.audioUnit)
+                {
+                    AudioUnitParameterValue currentScaledValue = 0;
+
+                    if (AudioUnitGetParameter (au, paramID, kAudioUnitScope_Global, 0, &currentScaledValue) == noErr)
+                        if (const auto text = getAUParameterStringFromValue (&currentScaledValue, 1024); text.isNotEmpty())
+                            return text;
+                }
+            }
+
+            return getText (getValue(), 1024);
+        }
+
         String getText (float value, int maximumLength) const override
         {
             if (! auValueStrings.isEmpty())
@@ -655,27 +713,18 @@ public:
 
             if (valuesHaveStrings)
             {
-                if (auto* au = pluginInstance.audioUnit)
+                if (const auto pluginText = getAUParameterStringFromValue (&scaledValue, maximumLength); pluginText.isNotEmpty())
                 {
-                    AudioUnitParameterStringFromValue stringValue;
-                    stringValue.inParamID = paramID;
-                    stringValue.inValue = &scaledValue;
-                    stringValue.outString = nullptr;
+                    double parsed = 0.0;
+                    const auto normalized = static_cast<double> (jlimit (0.0f, 1.0f, value));
+                    const auto scaled = static_cast<double> (scaledValue);
 
-                    UInt32 propertySize = sizeof (stringValue);
+                    if (tryParseStrictNumericHostedParamText (pluginText, parsed)
+                        && std::abs (parsed - normalized) <= 0.02
+                        && std::abs (scaled - normalized) > 0.02)
+                        return formatCompactHostedPlainValueText (scaled).substring (0, maximumLength);
 
-                    auto err = AudioUnitGetProperty (au,
-                                                     kAudioUnitProperty_ParameterStringFromValue,
-                                                     kAudioUnitScope_Global,
-                                                     0,
-                                                     &stringValue,
-                                                     &propertySize);
-
-                    if (! err && stringValue.outString != nullptr)
-                    {
-                        const CFUniquePtr<CFStringRef> ownedString { stringValue.outString };
-                        return String::fromCFString (stringValue.outString).substring (0, maximumLength);
-                    }
+                    return pluginText.substring (0, maximumLength);
                 }
             }
 
@@ -773,6 +822,35 @@ public:
 
     private:
         static constexpr auto maxStringsToCache = 10'000;
+
+        String getAUParameterStringFromValue (const AudioUnitParameterValue* valueToFormat,
+                                              int maximumLength) const
+        {
+            if (auto* au = pluginInstance.audioUnit)
+            {
+                AudioUnitParameterStringFromValue stringValue;
+                zerostruct (stringValue);
+                stringValue.inParamID = paramID;
+                stringValue.inValue = valueToFormat;
+
+                UInt32 propertySize = sizeof (stringValue);
+
+                const auto err = AudioUnitGetProperty (au,
+                                                       kAudioUnitProperty_ParameterStringFromValue,
+                                                       kAudioUnitScope_Global,
+                                                       0,
+                                                       &stringValue,
+                                                       &propertySize);
+
+                if (! err && stringValue.outString != nullptr)
+                {
+                    const CFUniquePtr<CFStringRef> ownedString { stringValue.outString };
+                    return String::fromCFString (stringValue.outString).substring (0, maximumLength);
+                }
+            }
+
+            return {};
+        }
 
         StringArray getDiscreteValueStrings() const
         {

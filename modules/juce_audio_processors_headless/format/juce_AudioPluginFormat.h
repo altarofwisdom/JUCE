@@ -161,17 +161,21 @@ public:
     */
     virtual void createARAFactoryAsync (const PluginDescription&, ARAFactoryCreationCallback callback) { callback ({}); }
 
+    /** Direct plugin creation — may be called from any thread for formats where
+        AudioComponentInstanceNew / DLL loading is thread-safe (AUv2, VST2, VST3).
+        Moved to public so hosts can instantiate off the message thread and keep
+        the UI responsive during heavy plugin loads (e.g. Omnisphere AU).
+        The callback may be invoked on the calling thread or (for AUv3) on an
+        unspecified Apple dispatch queue.
+    */
+    virtual void createPluginInstance (const PluginDescription&, double initialSampleRate,
+                                       int initialBufferSize, PluginCreationCallback) = 0;
+
 protected:
     //==============================================================================
     friend class AudioPluginFormatManager;
 
     AudioPluginFormat();
-
-    /** Implementors must override this function. This is guaranteed to be called on
-        the message thread. You may call the callback on any thread.
-    */
-    virtual void createPluginInstance (const PluginDescription&, double initialSampleRate,
-                                       int initialBufferSize, PluginCreationCallback) = 0;
 
 private:
     struct AsyncCreateMessage;

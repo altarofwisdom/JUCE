@@ -98,6 +98,45 @@ struct AlertWindowHelpers
                     return nullptr;
                 }
 
+                if (component != nullptr)
+                {
+                    const auto copyAlertColour = [this, component] (int colourId)
+                    {
+                        if (component->isColourSpecified (colourId))
+                            alert->setColour (colourId, component->findColour (colourId));
+                    };
+
+                    copyAlertColour (AlertWindow::backgroundColourId);
+                    copyAlertColour (AlertWindow::textColourId);
+                    copyAlertColour (AlertWindow::outlineColourId);
+                    copyAlertColour (TextEditor::highlightColourId);
+                    copyAlertColour (ProgressBar::backgroundColourId);
+                    copyAlertColour (ProgressBar::foregroundColourId);
+                    copyAlertColour (TextButton::buttonColourId);
+                    copyAlertColour (TextButton::buttonOnColourId);
+                    copyAlertColour (TextButton::textColourOffId);
+                    copyAlertColour (TextButton::textColourOnId);
+
+                    for (auto* child : alert->getChildren())
+                    {
+                        if (auto* button = dynamic_cast<TextButton*> (child))
+                        {
+                            if (component->isColourSpecified (TextButton::buttonColourId))
+                                button->setColour (TextButton::buttonColourId,
+                                                   component->findColour (TextButton::buttonColourId));
+                            if (component->isColourSpecified (TextButton::buttonOnColourId))
+                                button->setColour (TextButton::buttonOnColourId,
+                                                   component->findColour (TextButton::buttonOnColourId));
+                            if (component->isColourSpecified (TextButton::textColourOffId))
+                                button->setColour (TextButton::textColourOffId,
+                                                   component->findColour (TextButton::textColourOffId));
+                            if (component->isColourSpecified (TextButton::textColourOnId))
+                                button->setColour (TextButton::textColourOnId,
+                                                   component->findColour (TextButton::textColourOnId));
+                        }
+                    }
+                }
+
                 if (auto* parent = options.getParentComponent())
                 {
                     parent->addAndMakeVisible (alert);
