@@ -46,6 +46,12 @@ extern AppFocusChangeCallback appFocusChangeCallback;
 using CheckEventBlockedByModalComps = bool (*) (NSEvent*);
 extern CheckEventBlockedByModalComps isEventBlockedByModalComps;
 
+// PlugScope: When true, createWindowInstance() returns an NSPanel with
+// NSWindowStyleMaskNonactivatingPanel so the worker process window does not
+// steal macOS app activation from the host DAW on click.
+// Declared non-static so the worker process can set it via extern.
+std::atomic<bool> g_juceUseNSPanel { false };
+
 //==============================================================================
 static void resetTrackingArea (NSView* view)
 {
@@ -927,8 +933,12 @@ public:
 
     void redirectMouseDown (NSEvent* ev)
     {
-        if (! Process::isForegroundProcess())
-            Process::makeForegroundProcess();
+        // PlugScope: skip activation when the window is a non-activating NSPanel.
+        // Check the actual window instance (not the creation-time flag which is
+        // reset after the main editor window is built).
+        if (! [window isKindOfClass: [NSPanel class]])
+            if (! Process::isForegroundProcess())
+                Process::makeForegroundProcess();
 
         ModifierKeys::currentModifiers = ModifierKeys::getCurrentModifiers().withFlags (getModifierForButtonNumber ([ev buttonNumber]));
         sendMouseEvent (ev);
@@ -1683,6 +1693,12 @@ public:
         if ((flags & windowHasMinimiseButton) != 0)  style |= NSWindowStyleMaskMiniaturizable;
         if ((flags & windowHasCloseButton) != 0)     style |= NSWindowStyleMaskClosable;
         if ((flags & windowIsResizable) != 0)        style |= NSWindowStyleMaskResizable;
+
+        // PlugScope: mark the panel as non-activating so the window server
+        // does not activate the worker process when the user clicks it.
+        if (g_juceUseNSPanel.load (std::memory_order_relaxed))
+            style |= NSWindowStyleMaskNonactivatingPanel;
+
         return style;
     }
 
@@ -2214,8 +2230,10 @@ private:
 
         if (isInputAttempt)
         {
-            if (! [NSApp isActive])
-                [NSApp activateIgnoringOtherApps: YES];
+            // PlugScope: skip activation when the window is a non-activating NSPanel.
+            if (! [w isKindOfClass: [NSPanel class]])
+                if (! [NSApp isActive])
+                    [NSApp activateIgnoringOtherApps: YES];
 
             if (auto* modal = Component::getCurrentlyModalComponent())
                 modal->inputAttemptWhenModal();
@@ -3221,6 +3239,141 @@ private:
     static id getAccessibilityWindow (id self, SEL) { return self; }
 };
 
+//==============================================================================
+// PlugScope: NSPanel subclass for non-activating worker windows.
+// Identical to JuceNSWindowClass but inherits from NSPanel so the window server
+// honours NSWindowStyleMaskNonactivatingPanel (prevents app activation on click).
+struct JuceNSPanelClass final : public NSViewComponentPeerWrapper<ObjCClass<NSPanel>>
+{
+    JuceNSPanelClass()  : NSViewComponentPeerWrapper ("JUCEPanel_")
+    {
+        // NSPanel defaults canBecomeKeyWindow to NO for borderless panels.
+        // Plugin editors MUST accept keyboard input, so return YES, except for a window made to ignore
+        // key presses (ComponentPeer::windowIgnoresKeyPresses), which must never take the keyboard.
+        addMethod (@selector (canBecomeKeyWindow), [] (id self, SEL)
+        {
+            auto* owner = getOwner (self);
+            return owner == nullptr || (owner->getStyleFlags() & ComponentPeer::windowIgnoresKeyPresses) == 0;
+        });
+
+        // Worker process should never own the main window.
+        addMethod (@selector (canBecomeMainWindow), [] (id, SEL) { return NO; });
+
+        addMethod (@selector (becomeKeyWindow), [] (id self, SEL)
+        {
+            sendSuperclassMessage<void> (self, @selector (becomeKeyWindow));
+
+            if (auto* owner = getOwner (self))
+            {
+                jassert (! owner->inBecomeKeyWindow);
+
+                const ScopedValueSetter scope { owner->inBecomeKeyWindow, true };
+
+                if (owner->canBecomeKeyWindow())
+                {
+                    owner->becomeKeyWindow();
+                    return;
+                }
+
+                if (! owner->getComponent().isVisible())
+                    [(NSWindow*) self orderOut: nil];
+            }
+        });
+
+        addMethod (@selector (resignKeyWindow), [] (id self, SEL)
+        {
+            sendSuperclassMessage<void> (self, @selector (resignKeyWindow));
+
+            if (auto* owner = getOwner (self))
+                owner->resignKeyWindow();
+        });
+
+        addMethod (@selector (windowShouldClose:), [] (id self, SEL, id)
+        {
+            auto* owner = getOwner (self);
+            return owner == nullptr || owner->windowShouldClose();
+        });
+
+        addMethod (@selector (constrainFrameRect:toScreen:), [] (id self, SEL, NSRect frameRect, NSScreen* screen)
+        {
+            if (auto* owner = getOwner (self))
+            {
+                frameRect = sendSuperclassMessage<NSRect, NSRect, NSScreen*> (self, @selector (constrainFrameRect:toScreen:),
+                                                                              frameRect, screen);
+
+                // A move that keeps the offset of a child window from its parent is AppKit moving
+                // the child along with its parent (same rule as JuceNSWindowClass).
+                if (auto* parent = [(NSWindow*) self parentWindow]; parent != nil && owner->offsetFromParentWindow.has_value())
+                {
+                    const auto proposedOffset = Point<double> (frameRect.origin.x - [parent frame].origin.x,
+                                                               frameRect.origin.y - [parent frame].origin.y);
+
+                    if (proposedOffset == *owner->offsetFromParentWindow && NSEqualSizes (frameRect.size, [(NSWindow*) self frame].size))
+                        return frameRect;
+                }
+
+                frameRect = owner->constrainRect (frameRect);
+            }
+
+            return frameRect;
+        });
+
+        addMethod (@selector (windowWillResize:toSize:), [] (id self, SEL, NSWindow*, NSSize proposedFrameSize)
+        {
+            auto* owner = getOwner (self);
+
+            if (owner == nullptr)
+                return proposedFrameSize;
+
+            NSRect frameRect = flippedScreenRect ([(NSWindow*) self frame]);
+            frameRect.size = proposedFrameSize;
+
+            frameRect = owner->constrainRect (flippedScreenRect (frameRect));
+
+            owner->dismissModals();
+
+            return frameRect.size;
+        });
+
+        addMethod (@selector (windowDidExitFullScreen:), [] (id self, SEL, NSNotification*)
+        {
+            if (auto* owner = getOwner (self))
+                owner->resetWindowPresentation();
+        });
+
+        addMethod (@selector (windowWillStartLiveResize:), [] (id self, SEL, NSNotification*)
+        {
+            if (auto* owner = getOwner (self))
+                owner->liveResizingStart();
+        });
+
+        addMethod (@selector (windowDidEndLiveResize:), [] (id self, SEL, NSNotification*)
+        {
+            if (auto* owner = getOwner (self))
+                owner->liveResizingEnd();
+        });
+
+        addMethod (@selector (accessibilityTitle), [] (id self, SEL) { return [self title]; });
+        addMethod (@selector (accessibilityLabel), [] (id self, SEL) { return [getAccessibleChild (self) accessibilityLabel]; });
+        addMethod (@selector (accessibilityRole), [] (id, SEL) { return NSAccessibilityWindowRole; });
+
+        addMethod (@selector (accessibilitySubrole), [] (id, SEL) -> NSAccessibilitySubrole
+        {
+            return NSAccessibilityFloatingWindowSubrole;
+        });
+
+        addMethod (@selector (accessibilityTopLevelUIElement),      getAccessibilityWindow);
+        addMethod (@selector (accessibilityWindow),                 getAccessibilityWindow);
+
+        addProtocol (@protocol (NSWindowDelegate));
+
+        registerClass();
+    }
+
+private:
+    static id getAccessibilityWindow (id self, SEL) { return self; }
+};
+
 NSView* NSViewComponentPeer::createViewInstance()
 {
     static JuceNSViewClass cls;
@@ -3229,8 +3382,21 @@ NSView* NSViewComponentPeer::createViewInstance()
 
 NSWindow* NSViewComponentPeer::createWindowInstance()
 {
+    if (g_juceUseNSPanel.load (std::memory_order_relaxed))
+    {
+        static JuceNSPanelClass panelCls;
+        return (NSWindow*) panelCls.createInstance();
+    }
+
     static JuceNSWindowClass cls;
     return cls.createInstance();
+}
+
+// PlugScope: public API for enabling NSPanel mode from the worker process.
+// Matches extern "C" declaration in WorkerMain.
+extern "C" void juce_setUseNSPanel (bool enable)
+{
+    g_juceUseNSPanel.store (enable, std::memory_order_relaxed);
 }
 
 
